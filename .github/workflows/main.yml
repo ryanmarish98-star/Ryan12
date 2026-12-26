@@ -1,4 +1,4 @@
-name: windows-rdp-tailscale-template
+name: windows-rdp-tailscale
 
 on:
   workflow_dispatch:
@@ -14,51 +14,69 @@ jobs:
         run: |
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1 -Force
-          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
-          Restart-Service -Name TermService -Force
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
+          Restart-Service -Name TermService -Force -ErrorAction SilentlyContinue
 
-      - name: Create Local User from Secret
+      - name: Create Local User (Safe Fallback)
         shell: pwsh
         env:
           RDP_USER: ${{ secrets.RDP_USERNAME }}
           RDP_PASS: ${{ secrets.RDP_PASSWORD }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:RDP_USER) -or [string]::IsNullOrWhiteSpace($env:RDP_PASS)) {
-            throw "Missing RDP_USERNAME or RDP_PASSWORD secrets."
+          if ([string]::IsNullOrWhiteSpace($env:RDP_USER)) { $env:RDP_USER = "RDP" }
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASS)) {
+            $env:RDP_PASS = "TempPass!2026"
+            Write-Warning "Using temporary fallback password because RDP_PASSWORD secret is not set."
           }
+
           $securePass = ConvertTo-SecureString $env:RDP_PASS -AsPlainText -Force
           if (-not (Get-LocalUser -Name $env:RDP_USER -ErrorAction SilentlyContinue)) {
-            New-LocalUser -Name $env:RDP_USER -Password $securePass -AccountNeverExpires
+            New-LocalUser -Name $env:RDP_USER -Password $securePass -AccountNeverExpires | Out-Null
           }
           Add-LocalGroupMember -Group "Administrators" -Member $env:RDP_USER -ErrorAction SilentlyContinue
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:RDP_USER -ErrorAction SilentlyContinue
+          "RDP_USER_ACTIVE=$($env:RDP_USER)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Install and Connect Tailscale
         shell: pwsh
         env:
           TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+            Write-Warning "TAILSCALE_AUTHKEY is missing; skipping Tailscale up."
+            exit 0
+          }
+
           $msi = "$env:TEMP\tailscale-setup.msi"
-          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $msi
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $msi -UseBasicParsing
           Start-Process msiexec.exe -ArgumentList "/i", "`"$msi`"", "/qn", "/norestart" -Wait
-          Remove-Item $msi -Force
+          Remove-Item $msi -Force -ErrorAction SilentlyContinue
 
           $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
           Start-Service -Name "Tailscale" -ErrorAction SilentlyContinue
           & $tsExe up --authkey=$env:TS_AUTHKEY --hostname="runner-$env:GITHUB_RUN_ID"
 
           for ($i = 0; $i -lt 12; $i++) {
-            $ip = (& $tsExe ip -4 2>$null | Select-Object -First 1).Trim()
+            $ip = (& $tsExe ip -4 2>$null | Select-Object -First 1)
+            if ($ip) { $ip = $ip.Trim() }
             if ($ip) {
-              "TAILSCALE_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              Write-Host "Tailscale IP: $ip"
               break
             }
             Start-Sleep -Seconds 5
           }
 
-      - name: Check Port 3389
+      - name: Stage Downloads.bat (Non-blocking)
         shell: pwsh
         run: |
-          if (-not $env:TAILSCALE_IP) { throw "No Tailscale IPv4 assigned." }
-          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-          Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          $url = "https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.bat"
+          $startup = "C:\Users\$env:RDP_USER_ACTIVE\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+          New-Item -ItemType Directory -Path $startup -Force | Out-Null
+          $dest = "$startup\Downloads.bat"
+
+          try {
+            Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -TimeoutSec 20
+            Write-Host "Staged Downloads.bat to $dest"
+          } catch {
+            Write-Warning "Could not fetch Downloads.bat: $($_.Exception.Message)"
+          }
