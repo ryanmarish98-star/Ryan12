@@ -1,4 +1,4 @@
-name: win 11 + tailscale + Download.bat script
+Name: win 11 + tailscale + Download.bat script
 
 on:
   workflow_dispatch:
