@@ -1,149 +1,119 @@
-Name: win 11 + tailscale + Download.bat script
+name: windows-app-rdp-tailscale
 
 on:
   workflow_dispatch:
 
 jobs:
-  secure-rdp:
+  rdp-bridge:
     runs-on: windows-2022
     timeout-minutes: 350
 
     steps:
-      - name: Configure Core RDP Settings
+      - name: Validate Secrets
+        shell: pwsh
+        env:
+          TS_KEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+          RDP_PASS: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TS_KEY)) {
+            Write-Error "Add TAILSCALE_AUTHKEY in Settings -> Secrets and variables -> Actions."
+            exit 1
+          }
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASS)) {
+            "EFFECTIVE_PASS=MR.English2008" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Warning "RDP_PASSWORD secret not set; fallback password is active."
+          } else {
+            "EFFECTIVE_PASS=$($env:RDP_PASS)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+          "EFFECTIVE_USER=RDP" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Enable RDP & Firewall
         shell: pwsh
         run: |
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-            -Name "fDenyTSConnections" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-            -Name "UserAuthentication" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-            -Name "SecurityLayer" -Value 0 -Force
-
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
           netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null
-          netsh advfirewall firewall add rule name="RDP-Tailscale" `
-            dir=in action=allow protocol=TCP localport=3389
-
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
           Restart-Service -Name TermService -Force -ErrorAction SilentlyContinue
 
-      - name: Create RDP User
+      - name: Provision Local Account
+        shell: pwsh
+        run: |
+          $sec = ConvertTo-SecureString $env:EFFECTIVE_PASS -AsPlainText -Force
+          if (-not (Get-LocalUser -Name $env:EFFECTIVE_USER -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name $env:EFFECTIVE_USER -Password $sec -AccountNeverExpires | Out-Null
+          }
+          Add-LocalGroupMember -Group "Administrators" -Member $env:EFFECTIVE_USER -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:EFFECTIVE_USER -ErrorAction SilentlyContinue
+
+      - name: Setup Tailscale & Get IP
         shell: pwsh
         env:
-          SECRET_PASS: ${{ secrets.RDP_PASSWORD }}
+          TS_KEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
-          $username = "RDP"
-          if ([string]::IsNullOrWhiteSpace($env:SECRET_PASS)) {
-            $password = "MR.English2008"
-            Write-Warning "RDP_PASSWORD secret is not set; using fallback password."
-          } else {
-            $password = $env:SECRET_PASS
-          }
+          $msi = "$env:TEMP\ts-setup.msi"
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi" -OutFile $msi -UseBasicParsing
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$msi`"", "/quiet", "/norestart" -Wait
+          Remove-Item $msi -Force -ErrorAction SilentlyContinue
 
-          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
-          if (-not (Get-LocalUser -Name $username -ErrorAction SilentlyContinue)) {
-            New-LocalUser -Name $username -Password $securePass -AccountNeverExpires | Out-Null
-          }
-          Add-LocalGroupMember -Group "Administrators" -Member $username -ErrorAction SilentlyContinue
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username -ErrorAction SilentlyContinue
-
-          if (-not (Get-LocalUser -Name $username -ErrorAction SilentlyContinue)) {
-            Write-Error "User creation failed"
-            exit 1
-          }
-
-          "RDP_USER=$username" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "RDP_PASS=$password" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Install Tailscale
-        shell: pwsh
-        run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
-          $installerPath = "$env:TEMP\tailscale.msi"
-
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath -UseBasicParsing
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
-          Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
-
-      - name: Establish Tailscale Connection
-        shell: pwsh
-        env:
-          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
-            Write-Error "TAILSCALE_AUTHKEY secret is missing. Add it in Settings -> Secrets and variables -> Actions."
-            exit 1
-          }
-
-          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
           Start-Service -Name "Tailscale" -ErrorAction SilentlyContinue
-          & $tsExe up --authkey=$env:TS_AUTHKEY --hostname="gh-runner-$env:GITHUB_RUN_ID"
+          & $ts up --authkey=$env:TS_KEY --hostname="rdp-$env:GITHUB_RUN_ID"
 
-          $tsIP = $null
+          $ip = $null
+          for ($i = 0; $i -lt 15; $i++) {
+            $candidate = (& $ts ip -4 2>$null | Select-Object -First 1)
+            if ($candidate) { $ip = $candidate.Trim(); break }
+            Start-Sleep -Seconds 4
+          }
+          if (-not $ip) {
+            Write-Error "Tailscale did not assign an IPv4 address."
+            exit 1
+          }
+          "TS_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Publish Summary & Verify 3389
+        shell: pwsh
+        run: |
+          $check = Test-NetConnection -ComputerName $env:TS_IP -Port 3389
+          if (-not $check.TcpTestSucceeded) {
+            Write-Error "Port 3389 is not reachable on $env:TS_IP"
+            exit 1
+          }
+
+          @(
+            "### Windows App RDP Details"
+            "- **Address:** ``$($env:TS_IP)``"
+            "- **Username:** ``$($env:EFFECTIVE_USER)``"
+            "- **Password:** ``$($env:EFFECTIVE_PASS)``"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+          Write-Host "TS_IP=$($env:TS_IP) | USER=$($env:EFFECTIVE_USER) | PASS=$($env:EFFECTIVE_PASS)"
+
+      - name: Stage Script & Hold Session
+        shell: pwsh
+        run: |
+          $profileDir = "C:\Users\$($env:EFFECTIVE_USER)"
+          $startupDir = "$profileDir\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+          $scriptUrl = "https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.bat"
+          $scriptDest = "$startupDir\Downloads.bat"
+
           for ($i = 0; $i -lt 12; $i++) {
-            $ipCandidate = (& $tsExe ip -4 2>$null | Select-Object -First 1)
-            if ($ipCandidate) {
-              $tsIP = $ipCandidate.Trim()
-              break
-            }
-            Start-Sleep -Seconds 5
-          }
-
-          if (-not $tsIP) {
-            Write-Error "Tailscale IP not assigned. Exiting."
-            exit 1
-          }
-
-          "TAILSCALE_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Verify RDP Accessibility
-        shell: pwsh
-        run: |
-          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
-          if (-not $testResult.TcpTestSucceeded) {
-            Write-Error "TCP connection to RDP port 3389 failed"
-            exit 1
-          }
-          Write-Host "TCP connectivity successful!"
-
-      - name: Maintain Connection + Watch RDP User
-        shell: pwsh
-        run: |
-          Write-Host ""
-          Write-Host "=== RDP ACCESS (Windows App) ==="
-          Write-Host "Address:  $env:TAILSCALE_IP"
-          Write-Host "Username: $env:RDP_USER"
-          Write-Host "Password: $env:RDP_PASS"
-          Write-Host "================================"
-          Write-Host ""
-
-          $rdpProfile = "C:\Users\$env:RDP_USER"
-          $startupPath = "$rdpProfile\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
-          $downloadUrl = "https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.bat"
-          $downloadPath = "$startupPath\Downloads.bat"
-
-          $staged = $false
-          for ($attempt = 0; $attempt -lt 20; $attempt++) {
-            if (Test-Path $rdpProfile) {
+            if (Test-Path $profileDir) {
               try {
-                New-Item -ItemType Directory -Path $startupPath -Force | Out-Null
-                Invoke-WebRequest -Uri $downloadUrl -OutFile $downloadPath -UseBasicParsing -TimeoutSec 25
-                Write-Host "Downloads.bat staged to $downloadPath"
-                Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$downloadPath`"" -WindowStyle Minimized
-                $staged = $true
+                New-Item -ItemType Directory -Path $startupDir -Force | Out-Null
+                Invoke-WebRequest -Uri $scriptUrl -OutFile $scriptDest -UseBasicParsing -TimeoutSec 25
+                Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$scriptDest`"" -WindowStyle Minimized
               } catch {
-                Write-Warning "Error staging/running Downloads.bat: $($_.Exception.Message)"
+                Write-Warning "Downloads.bat step warning: $($_.Exception.Message)"
               }
               break
             }
-            Write-Host "[$(Get-Date)] Waiting for RDP profile..."
-            Start-Sleep -Seconds 15
-          }
-
-          if (-not $staged) {
-            Write-Warning "Skipped Downloads.bat staging (profile not ready or network issue)."
+            Start-Sleep -Seconds 10
           }
 
           while ($true) {
-            Write-Host "[$(Get-Date)] RDP Active - Address: $env:TAILSCALE_IP | User: $env:RDP_USER"
-            Start-Sleep -Seconds 300
+            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Listening on $($env:TS_IP):3389 as $($env:EFFECTIVE_USER)"
+            Start-Sleep -Seconds 240
           }
