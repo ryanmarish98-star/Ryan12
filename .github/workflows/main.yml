@@ -1,0 +1,64 @@
+name: windows-rdp-tailscale-template
+
+on:
+  workflow_dispatch:
+
+jobs:
+  rdp-session:
+    runs-on: windows-2022
+    timeout-minutes: 60
+
+    steps:
+      - name: Configure RDP
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1 -Force
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          Restart-Service -Name TermService -Force
+
+      - name: Create Local User from Secret
+        shell: pwsh
+        env:
+          RDP_USER: ${{ secrets.RDP_USERNAME }}
+          RDP_PASS: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RDP_USER) -or [string]::IsNullOrWhiteSpace($env:RDP_PASS)) {
+            throw "Missing RDP_USERNAME or RDP_PASSWORD secrets."
+          }
+          $securePass = ConvertTo-SecureString $env:RDP_PASS -AsPlainText -Force
+          if (-not (Get-LocalUser -Name $env:RDP_USER -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name $env:RDP_USER -Password $securePass -AccountNeverExpires
+          }
+          Add-LocalGroupMember -Group "Administrators" -Member $env:RDP_USER -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:RDP_USER -ErrorAction SilentlyContinue
+
+      - name: Install and Connect Tailscale
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          $msi = "$env:TEMP\tailscale-setup.msi"
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $msi
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$msi`"", "/qn", "/norestart" -Wait
+          Remove-Item $msi -Force
+
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          Start-Service -Name "Tailscale" -ErrorAction SilentlyContinue
+          & $tsExe up --authkey=$env:TS_AUTHKEY --hostname="runner-$env:GITHUB_RUN_ID"
+
+          for ($i = 0; $i -lt 12; $i++) {
+            $ip = (& $tsExe ip -4 2>$null | Select-Object -First 1).Trim()
+            if ($ip) {
+              "TAILSCALE_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              break
+            }
+            Start-Sleep -Seconds 5
+          }
+
+      - name: Check Port 3389
+        shell: pwsh
+        run: |
+          if (-not $env:TAILSCALE_IP) { throw "No Tailscale IPv4 assigned." }
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
